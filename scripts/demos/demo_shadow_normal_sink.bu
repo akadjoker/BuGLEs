@@ -1,0 +1,754 @@
+import math;
+using math;
+import path;
+using path;
+import OpenGl;
+using OpenGl;
+import GLM;
+using GLM;
+import ImGui;
+using ImGui;
+import STB;
+using STB;
+
+var SHADOW_SIZE    = 1024;
+var CAMERA_FOV_RAD = 55.0 * PI / 180.0;
+var CAMERA_NEAR    = 0.02;
+var CAMERA_FAR     = 2000.0;
+
+var hudBg   = Color(0, 0, 0, 152);
+var hudFg   = Color(245, 245, 245, 255);
+var hudInfo = Color(190, 220, 255, 255);
+var hudOk   = Color(180, 255, 200, 255);
+var hudWarn = Color(255, 220, 100, 255);
+
+
+def compileShader(stype, src)
+{
+    var s = glCreateShader(stype);
+    glShaderSource(s, src);
+    glCompileShader(s);
+    if (glGetShaderiv(s, GL_COMPILE_STATUS) == 0)
+    {
+        print("Shader compile error: " + glGetShaderInfoLog(s));
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+
+def linkProgram(vsSrc, fsSrc)
+{
+    var vs = compileShader(GL_VERTEX_SHADER, vsSrc);
+    if (vs <= 0) return 0;
+    var fs = compileShader(GL_FRAGMENT_SHADER, fsSrc);
+    if (fs <= 0) { glDeleteShader(vs); return 0; }
+    var p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (glGetProgramiv(p, GL_LINK_STATUS) == 0)
+    {
+        print("Shader link error: " + glGetProgramInfoLog(p));
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+
+class ShadowTarget
+{
+    var fbo;
+    var depth;
+    var color;
+    var size;
+
+    def init()
+    {
+        self.fbo   = 0;
+        self.depth = 0;
+        self.color = 0;
+        self.size  = 0;
+    }
+
+    def destroy()
+    {
+        if (self.depth > 0) glDeleteTextures(self.depth);
+        if (self.color > 0) glDeleteTextures(self.color);
+        if (self.fbo   > 0) glDeleteFramebuffers(self.fbo);
+        self.fbo = 0; self.depth = 0; self.color = 0; self.size = 0;
+    }
+}
+
+
+def makeShadowTarget(size)
+{
+    var rt   = ShadowTarget();
+    rt.size  = size;
+    rt.fbo   = glGenFramebuffers();
+    rt.depth = glGenTextures();
+    rt.color = glGenTextures();
+
+    glBindTexture(GL_TEXTURE_2D, rt.depth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nil);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glBindTexture(GL_TEXTURE_2D, rt.color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  GL_TEXTURE_2D, rt.depth, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
+    glDrawBuffers(1, [GL_COLOR_ATTACHMENT0]);
+    var status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE) { rt.destroy(); return nil; }
+    return rt;
+}
+
+
+// Plano horizontal – normal +Y  (vértices no plano xz, y=0)
+def makePlaneNY()
+{
+    var v = Float32Array([
+        -1.0, 0.0, -1.0,   0.0, 1.0, 0.0,   0.0, 0.0,
+         1.0, 0.0,  1.0,   0.0, 1.0, 0.0,   1.0, 1.0,
+         1.0, 0.0, -1.0,   0.0, 1.0, 0.0,   1.0, 0.0,
+        -1.0, 0.0, -1.0,   0.0, 1.0, 0.0,   0.0, 0.0,
+        -1.0, 0.0,  1.0,   0.0, 1.0, 0.0,   0.0, 1.0,
+         1.0, 0.0,  1.0,   0.0, 1.0, 0.0,   1.0, 1.0]
+    );
+    var vao = glGenVertexArrays();
+    var vbo = glGenBuffers();
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, v.byteLength(), v, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, false, 32, 0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, false, 32, 12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, false, 32, 24);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return [vao, vbo];
+}
+
+
+// Plano vertical – normal +X  (vértices no plano yz, x=0)
+def makePlaneNX()
+{
+    var v = Float32Array([
+         0.0, -1.0,  1.0,   1.0, 0.0, 0.0,   0.0, 0.0,
+         0.0, -1.0, -1.0,   1.0, 0.0, 0.0,   1.0, 0.0,
+         0.0,  1.0, -1.0,   1.0, 0.0, 0.0,   1.0, 1.0,
+         0.0, -1.0,  1.0,   1.0, 0.0, 0.0,   0.0, 0.0,
+         0.0,  1.0, -1.0,   1.0, 0.0, 0.0,   1.0, 1.0,
+         0.0,  1.0,  1.0,   1.0, 0.0, 0.0,   0.0, 1.0]
+    );
+    var vao = glGenVertexArrays();
+    var vbo = glGenBuffers();
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, v.byteLength(), v, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, false, 32, 0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, false, 32, 12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, false, 32, 24);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return [vao, vbo];
+}
+
+
+// Cubo (6 faces, usado para o cubo normal e o cubo fino)
+def makeCubeGeometry()
+{
+    var verts = Float32Array([
+        -1.0, -1.0,  1.0,   0.0,  0.0,  1.0,   0.0, 0.0,
+         1.0, -1.0,  1.0,   0.0,  0.0,  1.0,   1.0, 0.0,
+         1.0,  1.0,  1.0,   0.0,  0.0,  1.0,   1.0, 1.0,
+        -1.0, -1.0,  1.0,   0.0,  0.0,  1.0,   0.0, 0.0,
+         1.0,  1.0,  1.0,   0.0,  0.0,  1.0,   1.0, 1.0,
+        -1.0,  1.0,  1.0,   0.0,  0.0,  1.0,   0.0, 1.0,
+
+        -1.0, -1.0, -1.0,   0.0,  0.0, -1.0,   1.0, 0.0,
+        -1.0,  1.0, -1.0,   0.0,  0.0, -1.0,   1.0, 1.0,
+         1.0,  1.0, -1.0,   0.0,  0.0, -1.0,   0.0, 1.0,
+        -1.0, -1.0, -1.0,   0.0,  0.0, -1.0,   1.0, 0.0,
+         1.0,  1.0, -1.0,   0.0,  0.0, -1.0,   0.0, 1.0,
+         1.0, -1.0, -1.0,   0.0,  0.0, -1.0,   0.0, 0.0,
+
+        -1.0, -1.0, -1.0,  -1.0,  0.0,  0.0,   0.0, 0.0,
+        -1.0, -1.0,  1.0,  -1.0,  0.0,  0.0,   1.0, 0.0,
+        -1.0,  1.0,  1.0,  -1.0,  0.0,  0.0,   1.0, 1.0,
+        -1.0, -1.0, -1.0,  -1.0,  0.0,  0.0,   0.0, 0.0,
+        -1.0,  1.0,  1.0,  -1.0,  0.0,  0.0,   1.0, 1.0,
+        -1.0,  1.0, -1.0,  -1.0,  0.0,  0.0,   0.0, 1.0,
+
+         1.0, -1.0, -1.0,   1.0,  0.0,  0.0,   1.0, 0.0,
+         1.0,  1.0,  1.0,   1.0,  0.0,  0.0,   0.0, 1.0,
+         1.0, -1.0,  1.0,   1.0,  0.0,  0.0,   0.0, 0.0,
+         1.0, -1.0, -1.0,   1.0,  0.0,  0.0,   1.0, 0.0,
+         1.0,  1.0, -1.0,   1.0,  0.0,  0.0,   1.0, 1.0,
+         1.0,  1.0,  1.0,   1.0,  0.0,  0.0,   0.0, 1.0,
+
+        -1.0,  1.0, -1.0,   0.0,  1.0,  0.0,   0.0, 1.0,
+        -1.0,  1.0,  1.0,   0.0,  1.0,  0.0,   0.0, 0.0,
+         1.0,  1.0,  1.0,   0.0,  1.0,  0.0,   1.0, 0.0,
+        -1.0,  1.0, -1.0,   0.0,  1.0,  0.0,   0.0, 1.0,
+         1.0,  1.0,  1.0,   0.0,  1.0,  0.0,   1.0, 0.0,
+         1.0,  1.0, -1.0,   0.0,  1.0,  0.0,   1.0, 1.0,
+
+        -1.0, -1.0, -1.0,   0.0, -1.0,  0.0,   1.0, 1.0,
+         1.0, -1.0,  1.0,   0.0, -1.0,  0.0,   0.0, 0.0,
+        -1.0, -1.0,  1.0,   0.0, -1.0,  0.0,   1.0, 0.0,
+        -1.0, -1.0, -1.0,   0.0, -1.0,  0.0,   1.0, 1.0,
+         1.0, -1.0, -1.0,   0.0, -1.0,  0.0,   0.0, 1.0,
+         1.0, -1.0,  1.0,   0.0, -1.0,  0.0,   0.0, 0.0]
+    );
+    var vao = glGenVertexArrays();
+    var vbo = glGenBuffers();
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, verts.byteLength(), verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, false, 32, 0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, false, 32, 12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, false, 32, 24);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return [vao, vbo];
+}
+
+
+def prepareOverlay2D(screenW, screenH)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDepthMask(true);
+    glViewport(0, 0, screenW, max(screenH, 1));
+}
+
+
+SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
+InitWindow(1680, 960, "BuGL - Shadow Seam – Normal Depth Sink");
+SetTargetFPS(60);
+
+if (!InitImGui())
+{
+    CloseWindow();
+    return;
+}
+
+var cubeGeom  = makeCubeGeometry();
+var cubeVAO   = cubeGeom[0];
+var cubeVBO   = cubeGeom[1];
+
+var planeNYGeom = makePlaneNY();
+var planeNYVAO  = planeNYGeom[0];
+var planeNYVBO  = planeNYGeom[1];
+
+var planeNXGeom = makePlaneNX();
+var planeNXVAO  = planeNXGeom[0];
+var planeNXVBO  = planeNXGeom[1];
+
+
+// Depth VS lê a normal (location=1) para distinguir paredes de chão.
+// isWall = 1 - |normal.y|:  paredes (normal.y≈0) → 1,  chão (normal.y≈1) → 0.
+// Os vértices das paredes são afundados em Y por uShadowSink antes de projectar,
+// criando separação de profundidade no shadow map sem duplicar geometria.
+var depthVsSrc = @"
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4  uModel;
+uniform mat4  uLightView;
+uniform mat4  uLightProj;
+uniform float uShadowSink;
+void main()
+{
+    vec3 p      = aPos;
+    float isWall = 1.0 - abs(aNormal.y);
+    p.y += isWall * uShadowSink;
+    gl_Position = uLightProj * uLightView * uModel * vec4(p, 1.0);
+}
+";
+
+var depthFsSrc = @"
+#version 330 core
+out vec4 FragColor;
+void main()
+{
+    float d = gl_FragCoord.z;
+    float preview = pow(clamp(1.0 - d, 0.0, 1.0), 3.4);
+    FragColor = vec4(vec3(preview), 1.0);
+}
+";
+
+var sceneVsSrc = @"
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+uniform mat4 uModel;
+uniform mat4 uView;
+uniform mat4 uProj;
+out vec3 vWorldPos;
+out vec3 vNormal;
+void main()
+{
+    vec4 world  = uModel * vec4(aPos, 1.0);
+    vWorldPos   = world.xyz;
+    vNormal     = normalize(mat3(uModel) * aNormal);
+    gl_Position = uProj * uView * world;
+}
+";
+
+var sceneFsSrc = @"
+#version 330 core
+in vec3 vWorldPos;
+in vec3 vNormal;
+out vec4 FragColor;
+
+uniform vec3      uTint;
+uniform vec3      uLightDir;
+uniform vec3      uAmbient;
+uniform vec3      uViewPos;
+uniform mat4      uLightView;
+uniform mat4      uLightProj;
+uniform sampler2D uShadowMap;
+uniform vec2      uShadowTexelSize;
+uniform float     uShadowStrength;
+uniform float     uBiasMin;
+uniform float     uBiasMax;
+uniform float     uNormalBias;
+
+float sampleShadow(vec3 N, vec3 L)
+{
+    vec3 receiverPos = vWorldPos + N * uNormalBias;
+    vec4 sp   = uLightProj * uLightView * vec4(receiverPos, 1.0);
+    vec3 proj = sp.xyz / max(sp.w, 0.00001);
+    proj = proj * 0.5 + 0.5;
+    if (proj.z > 1.0) return 0.0;
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) return 0.0;
+    float ndl  = max(dot(N, L), 0.0);
+    float bias = max(uBiasMax * (1.0 - ndl), uBiasMin);
+    float shadow = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+        {
+            float closest = texture(uShadowMap, proj.xy + vec2(float(x), float(y)) * uShadowTexelSize).r;
+            shadow += (proj.z - bias) > closest ? 1.0 : 0.0;
+        }
+    return (shadow / 9.0) * uShadowStrength;
+}
+
+void main()
+{
+    vec3  N      = normalize(vNormal);
+    vec3  L      = normalize(-uLightDir);
+    vec3  V      = normalize(uViewPos - vWorldPos);
+    vec3  H      = normalize(L + V);
+    float ndl    = max(dot(N, L), 0.0);
+    float shadow = sampleShadow(N, L);
+    float spec   = pow(max(dot(N, H), 0.0), 36.0) * 0.18 * (1.0 - shadow);
+    float hemi   = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3  hi     = mix(vec3(0.05, 0.06, 0.08), vec3(0.20, 0.21, 0.25), hemi);
+    vec3  color  = uTint * (uAmbient + hi * 0.65 + vec3(ndl * (1.0 - shadow))) + vec3(spec);
+    color = mix(color, color * 0.82, shadow * 0.45);
+    FragColor = vec4(color, 1.0);
+}
+";
+
+var depthProg = linkProgram(depthVsSrc, depthFsSrc);
+var sceneProg = linkProgram(sceneVsSrc, sceneFsSrc);
+if (depthProg <= 0 || sceneProg <= 0)
+{
+    if (depthProg > 0) glDeleteProgram(depthProg);
+    if (sceneProg > 0) glDeleteProgram(sceneProg);
+    glDeleteBuffers(cubeVBO);
+    glDeleteVertexArrays(cubeVAO);
+    glDeleteBuffers(planeNYVBO);
+    glDeleteVertexArrays(planeNYVAO);
+    glDeleteBuffers(planeNXVBO);
+    glDeleteVertexArrays(planeNXVAO);
+    ShutdownImGui();
+    CloseWindow();
+    return;
+}
+
+var shadowRt = makeShadowTarget(SHADOW_SIZE);
+if (shadowRt == nil)
+{
+    glDeleteProgram(depthProg);
+    glDeleteProgram(sceneProg);
+    glDeleteBuffers(cubeVBO);
+    glDeleteVertexArrays(cubeVAO);
+    glDeleteBuffers(planeNYVBO);
+    glDeleteVertexArrays(planeNYVAO);
+    glDeleteBuffers(planeNXVBO);
+    glDeleteVertexArrays(planeNXVAO);
+    ShutdownImGui();
+    CloseWindow();
+    return;
+}
+
+glEnable(GL_DEPTH_TEST);
+glEnable(GL_CULL_FACE);
+glCullFace(GL_BACK);
+glClearColor(0.14, 0.16, 0.20, 1.0);
+
+var dModel      = glGetUniformLocation(depthProg, "uModel");
+var dLightView  = glGetUniformLocation(depthProg, "uLightView");
+var dLightProj  = glGetUniformLocation(depthProg, "uLightProj");
+var dShadowSink = glGetUniformLocation(depthProg, "uShadowSink");
+
+var sModel         = glGetUniformLocation(sceneProg, "uModel");
+var sView          = glGetUniformLocation(sceneProg, "uView");
+var sProj          = glGetUniformLocation(sceneProg, "uProj");
+var sLightView     = glGetUniformLocation(sceneProg, "uLightView");
+var sLightProj     = glGetUniformLocation(sceneProg, "uLightProj");
+var sTint          = glGetUniformLocation(sceneProg, "uTint");
+var sLightDir      = glGetUniformLocation(sceneProg, "uLightDir");
+var sAmbient       = glGetUniformLocation(sceneProg, "uAmbient");
+var sViewPos       = glGetUniformLocation(sceneProg, "uViewPos");
+var sShadowMap     = glGetUniformLocation(sceneProg, "uShadowMap");
+var sShadowTexelSz = glGetUniformLocation(sceneProg, "uShadowTexelSize");
+var sShadowStr     = glGetUniformLocation(sceneProg, "uShadowStrength");
+var sBiasMin       = glGetUniformLocation(sceneProg, "uBiasMin");
+var sBiasMax       = glGetUniformLocation(sceneProg, "uBiasMax");
+var sNormalBias    = glGetUniformLocation(sceneProg, "uNormalBias");
+
+glUseProgram(sceneProg);
+if (sShadowMap >= 0) glUniform1i(sShadowMap, 0);
+glUseProgram(0);
+
+var modelBuf     = @(16, TYPE_FLOAT);
+var viewBuf      = @(16, TYPE_FLOAT);
+var projBuf      = @(16, TYPE_FLOAT);
+var lightViewBuf = @(16, TYPE_FLOAT);
+var lightProjBuf = @(16, TYPE_FLOAT);
+var screenProj   = MatrixIdentity();
+var cachedSW     = 0;
+var cachedSH     = 0;
+
+var focusX = 0.0;
+var focusY = 0.0;
+var focusZ = 0.0;
+var yaw         = -130.0;
+var pitch       = -18.0;
+var camDistance = 18.0;
+var eyeX = 0.0; var eyeY = 8.0; var eyeZ = 14.0;
+
+var lightYaw      = -50.0;
+var lightPitch    = -45.0;
+var lightDistance = 16.0;
+var lightSpan     = 12.0;
+
+var ambientStrength = 0.10;
+var shadowStrength  = 1.00;
+var biasMin    = 0.00045;
+var biasMax    = 0.0045;
+var normalBias = 0.0;
+
+var shadowNoCull = true;
+
+// Sink aplicado no depth VS apenas aos vértices de paredes (|normal.y| ≈ 0).
+// O chão (normal.y = 1) não é afectado — isWall = 0.
+// Resolve o seam sem geometria extra nem duplicação de faces.
+var shadowSink = 0.05;
+
+var showUi = true;
+
+
+def writeModel(tx, ty, tz, sx, sy, sz)
+{
+    var m = MatrixScale(sx, sy, sz);
+    m = MatrixMultiply(m, MatrixTranslate(tx, ty, tz));
+    MatrixWriteBuffer(m, modelBuf);
+}
+
+
+def drawDepthVAO(vao, numVerts, tx, ty, tz, sx, sy, sz)
+{
+    writeModel(tx, ty, tz, sx, sy, sz);
+    glUniformMatrix4fv(dModel, 1, false, modelBuf);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, numVerts);
+    glBindVertexArray(0);
+}
+
+
+def drawSceneVAO(vao, numVerts, tx, ty, tz, sx, sy, sz, r, g, b)
+{
+    writeModel(tx, ty, tz, sx, sy, sz);
+    glUniformMatrix4fv(sModel, 1, false, modelBuf);
+    glUniform3f(sTint, r, g, b);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, numVerts);
+    glBindVertexArray(0);
+}
+
+
+def renderShadowPass(lightView, lightProj)
+{
+    MatrixWriteBuffer(lightView, lightViewBuf);
+    MatrixWriteBuffer(lightProj, lightProjBuf);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, shadowRt.fbo);
+    glViewport(0, 0, shadowRt.size, shadowRt.size);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    if (shadowNoCull) glDisable(GL_CULL_FACE);
+
+    glUseProgram(depthProg);
+    glUniformMatrix4fv(dLightView, 1, false, lightViewBuf);
+    glUniformMatrix4fv(dLightProj, 1, false, lightProjBuf);
+    glUniform1f(dShadowSink, shadowSink);
+
+    drawDepthVAO(planeNYVAO,    6,  0.0,            0.0, 0.0, 10.0, 1.0, 10.0);
+    drawDepthVAO(cubeVAO,      36,  0.0,            1.0, 0.0,  1.0, 1.0,  1.0);
+    drawDepthVAO(cubeVAO,      36, -3.0,            0.5, 0.0, 0.25, 0.5,  2.5);
+    drawDepthVAO(planeNXVAO,    6,  3.0, 2.5, 0.0,  1.0, 2.5,  2.5);
+    drawDepthVAO(planeNYVAO,    6,  0.0, 0.0, 4.0,  2.5, 1.0,  2.5);
+
+    glUseProgram(0);
+
+    if (shadowNoCull) glEnable(GL_CULL_FACE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+
+def renderScenePass(view, proj, lightView, lightProj, camX, camY, camZ,
+                    ldx, ldy, ldz)
+{
+    MatrixWriteBuffer(view,      viewBuf);
+    MatrixWriteBuffer(proj,      projBuf);
+    MatrixWriteBuffer(lightView, lightViewBuf);
+    MatrixWriteBuffer(lightProj, lightProjBuf);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, max(GetScreenWidth(), 1), max(GetScreenHeight(), 1));
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glCullFace(GL_BACK);
+
+    glUseProgram(sceneProg);
+    glUniformMatrix4fv(sView,      1, false, viewBuf);
+    glUniformMatrix4fv(sProj,      1, false, projBuf);
+    glUniformMatrix4fv(sLightView, 1, false, lightViewBuf);
+    glUniformMatrix4fv(sLightProj, 1, false, lightProjBuf);
+    glUniform3f(sLightDir,  ldx, ldy, ldz);
+    glUniform3f(sAmbient,   ambientStrength, ambientStrength, ambientStrength + 0.02);
+    glUniform3f(sViewPos,   camX, camY, camZ);
+    glUniform1f(sShadowStr,  shadowStrength);
+    glUniform1f(sBiasMin,    biasMin);
+    glUniform1f(sBiasMax,    biasMax);
+    glUniform1f(sNormalBias, normalBias);
+    glUniform2f(sShadowTexelSz, 1.0 / shadowRt.size, 1.0 / shadowRt.size);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, shadowRt.depth);
+
+    drawSceneVAO(planeNYVAO,    6,  0.0,            0.0, 0.0, 10.0, 1.0, 10.0,  0.78, 0.78, 0.78);
+    drawSceneVAO(cubeVAO,      36,  0.0,            1.0, 0.0,  1.0, 1.0,  1.0,  0.86, 0.90, 0.98);
+    drawSceneVAO(cubeVAO,      36, -3.0,            0.5, 0.0, 0.25, 0.5,  2.5,  0.95, 0.62, 0.28);
+    drawSceneVAO(planeNXVAO,    6,  3.0, 2.5, 0.0,  1.0, 2.5,  2.5,  0.30, 0.82, 0.55);
+    drawSceneVAO(planeNYVAO,    6,  0.0, 0.0, 4.0,  2.5, 1.0,  2.5,  0.92, 0.55, 0.55);
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+}
+
+
+while (!WindowShouldClose())
+{
+    var dt = GetFrameTime();
+    if (dt < 0.0001) dt = 0.0001;
+    if (dt > 0.05)   dt = 0.05;
+
+    var (mdx, mdy) = GetMouseDelta();
+    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
+    {
+        yaw   = yaw   + mdx * 0.12;
+        pitch = pitch - mdy * 0.12;
+        if (pitch >  89.0) pitch =  89.0;
+        if (pitch < -89.0) pitch = -89.0;
+    }
+
+    var yawRad   = yaw   * PI / 180.0;
+    var pitchRad = pitch * PI / 180.0;
+    var dirX = cos(pitchRad) * cos(yawRad);
+    var dirY = sin(pitchRad);
+    var dirZ = cos(pitchRad) * sin(yawRad);
+    var dl = sqrt(dirX*dirX + dirY*dirY + dirZ*dirZ);
+    if (dl > 0.0001) { dirX = dirX/dl; dirY = dirY/dl; dirZ = dirZ/dl; }
+
+    var rightX = dirZ; var rightZ = -dirX;
+    var rl = sqrt(rightX*rightX + rightZ*rightZ);
+    if (rl > 0.0001) { rightX = rightX/rl; rightZ = rightZ/rl; }
+
+    if (IsMouseButtonDown(MOUSE_BUTTON_MIDDLE))
+    {
+        var ps = camDistance * 0.003;
+        focusX = focusX - rightX * mdx * ps;
+        focusZ = focusZ - rightZ * mdx * ps;
+        focusY = focusY + mdy * ps;
+    }
+
+    camDistance = camDistance - GetMouseWheelMove() * 1.2;
+    if (camDistance <  3.0) camDistance =  3.0;
+    if (camDistance > 60.0) camDistance = 60.0;
+
+    if (IsKeyPressed(KEY_TAB)) showUi = !showUi;
+    if (IsKeyPressed(KEY_F))   shadowNoCull = !shadowNoCull;
+    if (IsKeyPressed(KEY_R))
+    {
+        focusX = 0.0; focusY = 0.0; focusZ = 0.0;
+        yaw = -130.0; pitch = -18.0; camDistance = 18.0;
+        lightYaw = -50.0; lightPitch = -45.0;
+    }
+
+    eyeX = focusX + dirX * camDistance;
+    eyeY = focusY + dirY * camDistance;
+    eyeZ = focusZ + dirZ * camDistance;
+
+    var lyRad = lightYaw   * PI / 180.0;
+    var lpRad = lightPitch * PI / 180.0;
+    var ldx = cos(lpRad) * cos(lyRad);
+    var ldy = sin(lpRad);
+    var ldz = cos(lpRad) * sin(lyRad);
+    var ll = sqrt(ldx*ldx + ldy*ldy + ldz*ldz);
+    if (ll < 0.0001) ll = 1.0;
+    ldx = ldx/ll; ldy = ldy/ll; ldz = ldz/ll;
+
+    var upY = 1.0; var upZ = 0.0;
+    if ((-ldy) > 0.98) { upY = 0.0; upZ = 1.0; }
+
+    var leX = focusX - ldx * lightDistance;
+    var leY = focusY + 2.0 - ldy * lightDistance;
+    var leZ = focusZ - ldz * lightDistance;
+    var lightView = MatrixLookAt(
+        Vector3(leX, leY, leZ),
+        Vector3(focusX, focusY + 2.0, focusZ),
+        Vector3(0.0, upY, upZ)
+    );
+    var lightProj = MatrixOrtho(-lightSpan, lightSpan, -lightSpan, lightSpan, 0.5, lightDistance * 3.5);
+
+    var view    = MatrixLookAt(Vector3(eyeX, eyeY, eyeZ), Vector3(focusX, focusY, focusZ), Vector3(0.0, 1.0, 0.0));
+    var screenW = GetScreenWidth();
+    var screenH = max(GetScreenHeight(), 1);
+    if (cachedSW != screenW || cachedSH != screenH)
+    {
+        screenProj = MatrixPerspective(CAMERA_FOV_RAD, screenW / screenH, CAMERA_NEAR, CAMERA_FAR);
+        cachedSW = screenW; cachedSH = screenH;
+    }
+
+    glEnable(GL_CULL_FACE);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    glCullFace(GL_BACK);
+
+    renderShadowPass(lightView, lightProj);
+
+    BeginDrawing();
+    renderScenePass(view, screenProj, lightView, lightProj,
+                    eyeX, eyeY, eyeZ, ldx, ldy, ldz);
+
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+
+    prepareOverlay2D(screenW, screenH);
+    DrawRectangle(18, 18, 980, 120, hudBg);
+    DrawText("Shadow Normal Sink – RMB orbit | MMB pan | Wheel zoom | R reset | TAB UI", 30, 28, 18, hudFg);
+    DrawText("Verde=parede NX(+X)  Amarelo=NX(-X)  Rosa=plano NY  Laranja=cubo fino  Azul=cubo", 30, 54, 16, hudInfo);
+
+    if (shadowNoCull)
+        DrawText("[F] Shadow pass: SEM cull face  (planos escrevem depth das 2 lados)", 30, 78, 16, hudOk);
+    else
+        DrawText("[F] Shadow pass: COM cull face  (plano de costas a luz nao escreve depth)", 30, 78, 16, hudWarn);
+
+    DrawText("Shadow sink=" + str(shadowSink) + "  FPS: " + str(GetFPS()), 30, 102, 16, hudOk);
+
+    if (showUi)
+    {
+        BeginImGui();
+        var panel = ImGui.Begin("Normal Depth Sink");
+        if (panel != nil && panel)
+        {
+            ImGui.Text("FIX: depth VS afunda paredes (|normal.y|~0) por");
+            ImGui.Text("uShadowSink antes de projectar no shadow map.");
+            ImGui.Text("Chao (normal.y=1) nao e afectado -> sem artefactos.");
+            ImGui.Separator();
+
+            var (chFix, nextFix) = ImGui.Checkbox("[F] Disable cull no shadow pass", shadowNoCull);
+            if (chFix) shadowNoCull = nextFix;
+
+            ImGui.Separator();
+            ImGui.Text("Normal Depth Sink (fix principal deste demo):");
+            var (chSk, nSk) = ImGui.SliderFloat("Shadow sink", shadowSink, 0.0, 0.5, "%.3f");
+            if (chSk) shadowSink = nSk;
+
+            ImGui.Separator();
+            var (chA, nA) = ImGui.SliderFloat("Ambient",        ambientStrength, 0.02, 0.65, "%.2f");
+            if (chA) ambientStrength = nA;
+            var (chS, nS) = ImGui.SliderFloat("Shadow strength", shadowStrength,  0.0,  1.0,  "%.2f");
+            if (chS) shadowStrength = nS;
+            var (chN, nN) = ImGui.SliderFloat("Bias min",     biasMin,    0.0000, 0.02,   "%.4f");
+            if (chN) biasMin = nN;
+            var (chX, nX) = ImGui.SliderFloat("Bias max",     biasMax,    0.0000, 0.0600, "%.4f");
+            if (chX) biasMax = nX;
+            var (chNB, nNB) = ImGui.SliderFloat("Normal bias", normalBias, 0.0,    0.15,   "%.4f");
+            if (chNB) normalBias = nNB;
+            var (chSp, nSp) = ImGui.SliderFloat("Light span",     lightSpan,     4.0,  30.0, "%.1f");
+            if (chSp) lightSpan = nSp;
+            var (chD, nD) = ImGui.SliderFloat("Light distance",   lightDistance,  6.0,  40.0, "%.1f");
+            if (chD) lightDistance = nD;
+            var (chLY, nLY) = ImGui.SliderFloat("Light yaw",      lightYaw,   -180.0, 180.0, "%.1f");
+            if (chLY) lightYaw = nLY;
+            var (chLP, nLP) = ImGui.SliderFloat("Light pitch",    lightPitch,  -89.0,  -5.0, "%.1f");
+            if (chLP) lightPitch = nLP;
+
+            ImGui.Separator();
+            ImGui.Text("Shadow pass preview");
+            ImGui.ImageButton("##sdw", shadowRt.color, 300, 300, 0.0, 1.0, 1.0, 0.0);
+        }
+        ImGui.End();
+        EndImGui();
+    }
+
+    EndDrawing();
+}
+
+shadowRt.destroy();
+glDeleteProgram(depthProg);
+glDeleteProgram(sceneProg);
+glDeleteBuffers(cubeVBO);
+glDeleteVertexArrays(cubeVAO);
+glDeleteBuffers(planeNYVBO);
+glDeleteVertexArrays(planeNYVAO);
+glDeleteBuffers(planeNXVBO);
+glDeleteVertexArrays(planeNXVAO);
+ShutdownImGui();
+CloseWindow();
