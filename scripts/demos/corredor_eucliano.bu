@@ -1,0 +1,374 @@
+import math;
+using math;
+import OpenGl;
+using OpenGl;
+
+var hudBg     = Color(0,   0,   0,   156);
+var hudFg     = Color(245, 245, 245, 255);
+var hudInfo   = Color(170, 220, 255, 255);
+var hudAccent = Color(255, 210, 120, 255);
+
+
+def compileShader(stype, src)
+{
+    var s = glCreateShader(stype);
+    glShaderSource(s, src);
+    glCompileShader(s);
+    if (glGetShaderiv(s, GL_COMPILE_STATUS) == 0)
+    {
+        print("Corredor shader compile error: " + glGetShaderInfoLog(s));
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+
+def linkProgram(vsSrc, fsSrc)
+{
+    var vs = compileShader(GL_VERTEX_SHADER,   vsSrc);
+    if (vs <= 0) return 0;
+    var fs = compileShader(GL_FRAGMENT_SHADER, fsSrc);
+    if (fs <= 0) { glDeleteShader(vs); return 0; }
+
+    var p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (glGetProgramiv(p, GL_LINK_STATUS) == 0)
+    {
+        print("Corredor shader link error: " + glGetProgramInfoLog(p));
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+
+SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT);
+InitWindow(1400, 860, "BuGL Demo - Corredor Eucliano Simples");
+SetTargetFPS(60);
+
+var vsSrc =
+"#version 330 core\n" +
+"layout(location = 0) in vec2 aPos;\n" +
+"out vec2 vUV;\n" +
+"void main() {\n" +
+"    vUV = aPos * 0.5 + 0.5;\n" +
+"    gl_Position = vec4(aPos, 0.0, 1.0);\n" +
+"}\n";
+
+var fsSrc =
+"#version 330 core\n" +
+"in vec2 vUV;\n" +
+"out vec4 FragColor;\n" +
+"uniform vec2  uResolution;\n" +
+"uniform float uTime;\n" +
+"uniform vec3  uCamPos;\n" +
+"uniform vec2  uCamAngles;\n" +
+"uniform float uCorrLen;\n" +
+"\n" +
+"#define MAX_STEPS 224\n" +
+"#define MAX_DIST  220.0\n" +
+"#define SURF_EPS  0.0012\n" +
+"\n" +
+"float sdBox(vec3 p, vec3 b) {\n" +
+"    vec3 q = abs(p) - b;\n" +
+"    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);\n" +
+"}\n" +
+"\n" +
+"vec2 opUnion(vec2 a, vec2 b) {\n" +
+"    return (a.x < b.x) ? a : b;\n" +
+"}\n" +
+"\n" +
+"// Materiais: 1=chao  2=moldura  3=paredes  4=parede-fundo  5=luz-teto\n" +
+"vec2 mapScene(vec3 p) {\n" +
+"    vec2 res = vec2(1e6, -1.0);\n" +
+"    const float HW = 1.5;   // meia-largura corredor\n" +
+"    const float HH = 1.0;   // meia-altura  corredor\n" +
+"    float cL  = uCorrLen;\n" +
+"\n" +
+"    // --- Chao global (y = -HH = -1.0) ---\n" +
+"    res = opUnion(res, vec2(p.y + HH, 1.0));\n" +
+"\n" +
+"    // --- Moldura de entrada (em z = 0) ---\n" +
+"    // Laje de z = -0.20 ate z = 0.0, exterior 2.4 x 1.9, abertura 1.5 x 1.0\n" +
+"    vec3  pf      = vec3(p.x, p.y, p.z + 0.10);\n" +
+"    float frmOuter = sdBox(pf, vec3(HW + 0.90, HH + 0.90, 0.10)) - 0.015;\n" +
+"    float frmHole  = sdBox(pf, vec3(HW,        HH,        0.30));\n" +
+"    res = opUnion(res, vec2(max(frmOuter, -frmHole), 2.0));\n" +
+"\n" +
+"    // --- Interior do corredor (apenas na gama Z relevante) ---\n" +
+"    if (p.z > -0.25 && p.z < cL + 0.25) {\n" +
+"        float cZ  = p.z - cL * 0.5;\n" +
+"        float cZh = cL * 0.5 + 0.15;\n" +
+"\n" +
+"        // Teto (superficie interna em y = +HH = 1.0)\n" +
+"        float ce = sdBox(vec3(p.x, p.y - (HH + 0.08), cZ), vec3(HW + 0.08, 0.08, cZh));\n" +
+"        res = opUnion(res, vec2(ce, 3.0));\n" +
+"\n" +
+"        // Parede esquerda (superficie interna em x = -HW = -1.5)\n" +
+"        float lw = sdBox(vec3(p.x + (HW + 0.08), p.y, cZ), vec3(0.08, HH + 0.16, cZh));\n" +
+"        res = opUnion(res, vec2(lw, 3.0));\n" +
+"\n" +
+"        // Parede direita (superficie interna em x = +HW = 1.5)\n" +
+"        float rw = sdBox(vec3(p.x - (HW + 0.08), p.y, cZ), vec3(0.08, HH + 0.16, cZh));\n" +
+"        res = opUnion(res, vec2(rw, 3.0));\n" +
+"\n" +
+"        // Parede do fundo (em z = cL)\n" +
+"        float bw = sdBox(vec3(p.x, p.y, p.z - (cL + 0.10)), vec3(HW + 0.08, HH + 0.08, 0.10));\n" +
+"        res = opUnion(res, vec2(bw, 4.0));\n" +
+"\n" +
+"        // Tiras de luz no teto (repetidas a cada 5.0 unidades)\n" +
+"        float rep = mod(p.z + 2.5, 5.0) - 2.5;\n" +
+"        float lt  = sdBox(vec3(p.x, p.y - (HH - 0.06), rep), vec3(0.30, 0.04, 0.80));\n" +
+"        res = opUnion(res, vec2(lt, 5.0));\n" +
+"\n" +
+"        // Rodape das paredes (decoracao)\n" +
+"        float rbL = sdBox(vec3(p.x + (HW - 0.02), p.y + HH - 0.12, cZ), vec3(0.06, 0.12, cZh));\n" +
+"        float rbR = sdBox(vec3(p.x - (HW - 0.02), p.y + HH - 0.12, cZ), vec3(0.06, 0.12, cZh));\n" +
+"        res = opUnion(res, vec2(min(rbL, rbR), 2.0));\n" +
+"    }\n" +
+"\n" +
+"    return res;\n" +
+"}\n" +
+"\n" +
+"vec3 calcNormal(vec3 p) {\n" +
+"    vec2 e = vec2(0.0014, 0.0);\n" +
+"    return normalize(vec3(\n" +
+"        mapScene(p + e.xyy).x - mapScene(p - e.xyy).x,\n" +
+"        mapScene(p + e.yxy).x - mapScene(p - e.yxy).x,\n" +
+"        mapScene(p + e.yyx).x - mapScene(p - e.yyx).x\n" +
+"    ));\n" +
+"}\n" +
+"\n" +
+"float softShadow(vec3 ro, vec3 rd) {\n" +
+"    float res = 1.0, t = 0.05;\n" +
+"    for (int i = 0; i < 20; i++) {\n" +
+"        float h = mapScene(ro + rd * t).x;\n" +
+"        if (h < 0.001) return 0.0;\n" +
+"        res = min(res, 9.0 * h / t);\n" +
+"        t  += clamp(h, 0.04, 0.50);\n" +
+"        if (t > 30.0) break;\n" +
+"    }\n" +
+"    return clamp(res, 0.0, 1.0);\n" +
+"}\n" +
+"\n" +
+"float calcAO(vec3 p, vec3 n) {\n" +
+"    float occ = 0.0, sca = 1.0;\n" +
+"    for (int i = 0; i < 5; i++) {\n" +
+"        float h = 0.03 + 0.12 * float(i) / 4.0;\n" +
+"        float d = mapScene(p + n * h).x;\n" +
+"        occ += (h - d) * sca;\n" +
+"        sca *= 0.72;\n" +
+"    }\n" +
+"    return clamp(1.0 - occ * 1.9, 0.0, 1.0);\n" +
+"}\n" +
+"\n" +
+"vec3 materialColor(float id, vec3 p) {\n" +
+"    if (id < 1.5) {\n" +
+"        // Chao: padrao xadrez azulado\n" +
+"        float c = mod(floor(p.x * 0.65) + floor(p.z * 0.65), 2.0);\n" +
+"        return mix(vec3(0.09, 0.09, 0.11), vec3(0.18, 0.18, 0.22), c);\n" +
+"    }\n" +
+"    if (id < 2.5) return vec3(0.46, 0.40, 0.32);  // moldura/rodape: pedra arenosa\n" +
+"    if (id < 3.5) return vec3(0.84, 0.82, 0.78);  // paredes/teto: reboco claro\n" +
+"    if (id < 4.5) return vec3(0.60, 0.58, 0.54);  // parede fundo: um pouco mais escura\n" +
+"    return vec3(2.4, 2.2, 1.6);                    // tira de luz: muito brilhante\n" +
+"}\n" +
+"\n" +
+"float emissive(float id) {\n" +
+"    if (id > 4.5) return 1.4 + 0.25 * sin(uTime * 1.8);\n" +
+"    return 0.0;\n" +
+"}\n" +
+"\n" +
+"vec2 rayMarch(vec3 ro, vec3 rd) {\n" +
+"    float t = 0.0, m = -1.0;\n" +
+"    for (int i = 0; i < MAX_STEPS; i++) {\n" +
+"        vec2 h = mapScene(ro + rd * t);\n" +
+"        if (h.x < SURF_EPS) { m = h.y; break; }\n" +
+"        t += h.x * 0.90;\n" +
+"        if (t > MAX_DIST) break;\n" +
+"    }\n" +
+"    return vec2(t, m);\n" +
+"}\n" +
+"\n" +
+"void main() {\n" +
+"    vec2 uv = (gl_FragCoord.xy * 2.0 - uResolution) / uResolution.y;\n" +
+"    float yaw   = uCamAngles.x;\n" +
+"    float pitch = uCamAngles.y;\n" +
+"    vec3 fwd   = normalize(vec3(cos(pitch)*cos(yaw), sin(pitch), cos(pitch)*sin(yaw)));\n" +
+"    vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));\n" +
+"    vec3 up    = cross(right, fwd);\n" +
+"    vec3 ro    = uCamPos;\n" +
+"    vec3 rd    = normalize(fwd + uv.x * right + uv.y * up);\n" +
+"\n" +
+"    vec2  hit   = rayMarch(ro, rd);\n" +
+"    float t     = hit.x;\n" +
+"    float matId = hit.y;\n" +
+"\n" +
+"    // Ceu exterior suave\n" +
+"    vec3 sky = mix(vec3(0.50, 0.60, 0.78), vec3(0.80, 0.86, 0.96),\n" +
+"                   clamp(rd.y * 0.5 + 0.5, 0.0, 1.0));\n" +
+"    vec3 col = sky;\n" +
+"\n" +
+"    if (matId > 0.0) {\n" +
+"        vec3 p = ro + rd * t;\n" +
+"        vec3 n = calcNormal(p);\n" +
+"\n" +
+"        // Luz A: sol vindo de cima-frente-direita (ilumina o exterior e a moldura)\n" +
+"        vec3 ldA  = normalize(vec3(1.2, 2.0, 0.8));\n" +
+"        // Luz B: luz de teto (de cima, mais quente, ilumina o interior)\n" +
+"        vec3 ldB  = normalize(vec3(0.0, 1.0, 0.2));\n" +
+"\n" +
+"        float shA  = softShadow(p + n * 0.012, ldA);\n" +
+"        float difA = max(dot(n, ldA), 0.0) * shA;\n" +
+"        float difB = max(dot(n, ldB), 0.0);\n" +
+"        float ao   = calcAO(p, n);\n" +
+"\n" +
+"        vec3  base    = materialColor(matId, p);\n" +
+"        vec3  viewDir = normalize(ro - p);\n" +
+"        float specA   = pow(max(dot(reflect(-ldA, n), viewDir), 0.0), 36.0) * shA;\n" +
+"        float specB   = pow(max(dot(reflect(-ldB, n), viewDir), 0.0), 24.0);\n" +
+"        float fres    = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0);\n" +
+"\n" +
+"        vec3 lit = base * (\n" +
+"            0.10 * ao +\n" +
+"            difA * vec3(1.00, 0.97, 0.90) * 0.80 +\n" +
+"            difB * vec3(1.00, 0.94, 0.78) * 0.50\n" +
+"        );\n" +
+"        lit += vec3(specA) * 0.18;\n" +
+"        lit += vec3(specB) * 0.10;\n" +
+"        lit += base * fres * 0.06;\n" +
+"        lit += base * emissive(matId) * 0.18;\n" +
+"\n" +
+"        col = lit;\n" +
+"    }\n" +
+"\n" +
+"    // Tonemapping + gamma\n" +
+"    col = vec3(1.0) - exp(-col * 1.08);\n" +
+"    col = pow(col, vec3(1.0 / 2.2));\n" +
+"    FragColor = vec4(col, 1.0);\n" +
+"}\n";
+
+var program = linkProgram(vsSrc, fsSrc);
+if (program <= 0) { CloseWindow(); return; }
+
+var quadVerts = Float32Array([
+    -1.0, -1.0,
+     1.0, -1.0,
+    -1.0,  1.0,
+     1.0,  1.0
+]);
+
+var quadVAO = glGenVertexArrays();
+var quadVBO = glGenBuffers();
+glBindVertexArray(quadVAO);
+glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
+glBufferData(GL_ARRAY_BUFFER, quadVerts.byteLength(), quadVerts, GL_STATIC_DRAW);
+glEnableVertexAttribArray(0);
+glVertexAttribPointer(0, 2, GL_FLOAT, false, 8, 0);
+glBindVertexArray(0);
+glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+var locResolution = glGetUniformLocation(program, "uResolution");
+var locTime       = glGetUniformLocation(program, "uTime");
+var locCamPos     = glGetUniformLocation(program, "uCamPos");
+var locCamAngles  = glGetUniformLocation(program, "uCamAngles");
+var locCorrLen    = glGetUniformLocation(program, "uCorrLen");
+
+// Camera inicial: fora do corredor, a olhar para +Z (yaw=90 deg)
+var eyeX    = 0.0;
+var eyeY    = 0.2;
+var eyeZ    = -7.0;
+var yaw     = 90.0;  // 90 graus => forward = (0, 0, 1)
+var pitch   = 0.0;
+var timeSec = 0.0;
+var corrLen = 30.0;   // comprimento do corredor em unidades
+var deg2rad = PI / 180.0;
+
+while (!WindowShouldClose())
+{
+    var dt = GetFrameTime();
+    if (dt < 0.0001) dt = 0.0001;
+    if (dt > 0.05)   dt = 0.05;
+    timeSec += dt;
+
+    // Rotacao do rato com botao direito
+    var (mdx, mdy) = GetMouseDelta();
+    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT))
+    {
+        yaw   += mdx * 0.12;
+        pitch -= mdy * 0.12;
+        if (pitch >  89.0) pitch =  89.0;
+        if (pitch < -89.0) pitch = -89.0;
+    }
+
+    // Comprimento do corredor
+    if (IsKeyPressed(KEY_ONE))   corrLen = 12.0;
+    if (IsKeyPressed(KEY_TWO))   corrLen = 30.0;
+    if (IsKeyPressed(KEY_THREE)) corrLen = 90.0;
+
+    // Reset
+    if (IsKeyPressed(KEY_R))
+    {
+        eyeX = 0.0; eyeY = 0.2; eyeZ = -7.0;
+        yaw  = 90.0; pitch = 0.0; corrLen = 30.0;
+    }
+
+    // Calcular vetores de camera
+    var yawRad   = yaw   * deg2rad;
+    var pitchRad = pitch * deg2rad;
+    var fx = cos(pitchRad) * cos(yawRad);
+    var fy = sin(pitchRad);
+    var fz = cos(pitchRad) * sin(yawRad);
+    var fl = sqrt(fx*fx + fy*fy + fz*fz);
+    if (fl > 0.0001) { fx /= fl; fy /= fl; fz /= fl; }
+
+    // Right vector (no Y component para strafe flat)
+    var rx = -fz;
+    var rz =  fx;
+    var rl = sqrt(rx*rx + rz*rz);
+    if (rl > 0.0001) { rx /= rl; rz /= rl; }
+
+    var move = 4.5 * dt;
+    if (IsKeyDown(KEY_LEFT_SHIFT)) move = move * 2.5;
+    if (IsKeyDown(KEY_W)) { eyeX += fx*move; eyeY += fy*move; eyeZ += fz*move; }
+    if (IsKeyDown(KEY_S)) { eyeX -= fx*move; eyeY -= fy*move; eyeZ -= fz*move; }
+    if (IsKeyDown(KEY_A)) { eyeX -= rx*move; eyeZ -= rz*move; }
+    if (IsKeyDown(KEY_D)) { eyeX += rx*move; eyeZ += rz*move; }
+    if (IsKeyDown(KEY_SPACE)) eyeY += move;
+    if (IsKeyDown(KEY_C))     eyeY -= move;
+
+    BeginDrawing();
+    glViewport(0, 0, GetScreenWidth(), GetScreenHeight());
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(program);
+    glUniform2f(locResolution, GetScreenWidth(), max(GetScreenHeight(), 1));
+    glUniform1f(locTime,       timeSec);
+    glUniform3f(locCamPos,     eyeX, eyeY, eyeZ);
+    glUniform2f(locCamAngles,  yawRad, pitchRad);
+    glUniform1f(locCorrLen,    corrLen);
+    glBindVertexArray(quadVAO);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glUseProgram(0);
+
+    // HUD
+    DrawRectangle(18, 18, 840, 118, hudBg);
+    DrawText("Corredor Eucliano Simples", 32, 30, 26, hudFg);
+    DrawText("RMB olhar | WASD mover | SPACE/C cima/baixo | SHIFT rapido | R reset", 32, 66, 18, hudInfo);
+    DrawText("1 = curto (12u)   2 = medio (30u)   3 = longo (90u)   Sem fog   Geometria euclidiana", 32, 94, 18, hudAccent);
+
+    EndDrawing();
+}
+
+glDeleteBuffers(quadVBO);
+glDeleteVertexArrays(quadVAO);
+glDeleteProgram(program);
+CloseWindow();
